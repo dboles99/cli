@@ -287,6 +287,25 @@ pub struct Finding {
     pub lifecycle_state: String,
     pub remediation: Option<String>,
     pub evidence_refs: Vec<EvidenceRef>,
+    /// The bound review rules the reviewer cited. An older server omits it.
+    #[serde(default)]
+    pub rule_refs: Vec<FindingRuleRef>,
+}
+
+/// One review rule a finding cites, by key and the revisions its assessment
+/// showed the reviewer.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FindingRuleRef {
+    pub key: String,
+    pub revisions: Vec<FindingRuleRevision>,
+}
+
+/// One cited layer of a rule key. The CLI reads only what it prints; `--json`
+/// prints the server document unchanged.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct FindingRuleRevision {
+    #[serde(default)]
+    pub blocks_merge: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -338,10 +357,12 @@ pub struct ScanRequest {
 }
 
 /// What a scan request resolved to. `outcome` is `CREATED`, `EXISTING` or
-/// `REPOSITORY_UNAVAILABLE`; only the first two name a review.
+/// `REPOSITORY_UNAVAILABLE`. An existing receipt may have no review.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ScanResponse {
     pub resolution_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub outcome: String,
     #[serde(default)]
     pub review_id: Option<Uuid>,

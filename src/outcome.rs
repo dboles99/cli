@@ -33,6 +33,37 @@ pub(crate) fn same_review(detail: &ReviewDetail, requested: Uuid) -> Result<(), 
     }
 }
 
+/// A review was asked for by head commit, or read with `--head`, but the
+/// server's own account of it names a different head or none. `returned` is
+/// already safe to print on one line.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "proofline asked for the review of {requested}, but the server returned head commit {returned}"
+)]
+pub(crate) struct WrongHead {
+    pub(crate) requested: String,
+    pub(crate) returned: String,
+}
+
+/// Confirms `detail` is of the `requested` head commit. A hexadecimal SHA
+/// names the same commit in either letter case, so case is not compared. A
+/// review that records no head is not of any requested head, and neither is a
+/// patch review: its head is a revision ID, not a commit, so it is returned
+/// with the `patch:` prefix the review list gives it.
+pub(crate) fn same_head(detail: &ReviewDetail, requested: &str) -> Result<(), WrongHead> {
+    let patch = detail.kind == "PATCH";
+    let returned = match detail.head_commit_sha.as_deref() {
+        Some(head) if !patch && head.eq_ignore_ascii_case(requested) => return Ok(()),
+        Some(head) if patch => format!("patch:{}", crate::text::one_line(head)),
+        Some(head) => crate::text::one_line(head),
+        None => "none".to_owned(),
+    };
+    Err(WrongHead {
+        requested: requested.to_owned(),
+        returned,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
@@ -95,6 +126,27 @@ pub fn terminal(review: &ReviewDetail) -> Option<Outcome> {
         }
         _ => Some(Outcome::Incomplete),
     }
+}
+
+/// Why a review's result is incomplete, in the codes its detail prints: the
+/// review-level gap, then the CODE gaps, then each environment assessment's,
+/// each code once.
+pub(crate) fn gaps(review: &ReviewDetail) -> Vec<String> {
+    let mut gaps: Vec<String> = review_gap(review).map(str::to_owned).into_iter().collect();
+    if let Some(code) = code_assessment(review) {
+        gaps.extend(code_gap(code).unwrap_or_default());
+    } else if code_unavailable(review) {
+        gaps.push("CODE_ASSESSMENT_UNAVAILABLE".to_owned());
+    }
+    gaps.extend(
+        review
+            .assessments
+            .iter()
+            .flat_map(|item| gap(item).unwrap_or_default()),
+    );
+    let mut seen = std::collections::HashSet::new();
+    gaps.retain(|code| seen.insert(code.clone()));
+    gaps
 }
 
 /// A review-level gap, apart from the CODE and environment assessment gaps.
@@ -196,6 +248,39 @@ pub(crate) fn code_gap(code: &CodeAssessment) -> Option<Vec<String>> {
         reasons.push("CODE_ASSESSMENT_STATE_UNAVAILABLE".to_owned());
     }
     (!reasons.is_empty()).then_some(reasons)
+}
+
+/// The public cause of a review that credits could not pay for.
+pub(crate) const OUT_OF_CREDITS: &str = "OUT_OF_CREDITS";
+
+/// The next step for a review that credits could not pay for. An organization
+/// model provider key can fund eligible code reviews only, so each combination
+/// says which part a key can cover and which needs hosted credits.
+pub(crate) fn credit_repair(code: bool, environment: bool) -> Option<&'static str> {
+    match (code, environment) {
+        (true, false) => Some(
+            "The code review ran out of credits. A model manager can use the Free tier when the repository's model uses the organization's active API key, unless the organization requires zero retention. Otherwise, fund hosted credits through Billing or sales. Then run the review again.",
+        ),
+        (false, true) => Some(
+            "Environment checks ran out of credits. They need hosted credits, which an organization API key does not provide. Fund them through Billing or sales, then run the review again.",
+        ),
+        (true, true) => Some(
+            "The code review and environment checks ran out of credits. The organization's active API key on the repository's model can cover the code review under the Free tier, unless the organization requires zero retention. Environment checks still need hosted credits through Billing or sales before you run the review again.",
+        ),
+        (false, false) => None,
+    }
+}
+
+/// [`credit_repair`] for a review whose code lane or environment assessments
+/// record `OUT_OF_CREDITS`.
+pub(crate) fn review_credit_repair(review: &ReviewDetail) -> Option<&'static str> {
+    let out = |gap: Option<Vec<String>>| {
+        gap.is_some_and(|codes| codes.iter().any(|code| code == OUT_OF_CREDITS))
+    };
+    credit_repair(
+        code_assessment(review).is_some_and(|code| out(code_gap(code))),
+        review.assessments.iter().any(|item| out(gap(item))),
+    )
 }
 
 /// Why an assessment's result is incomplete, or `None` when it is complete.
@@ -344,6 +429,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn same_head_ignores_letter_case_and_refuses_another_or_no_head() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let mut detail = review("COMPLETED", Vec::new(), 0);
+        detail.head_commit_sha = Some(sha.to_ascii_uppercase());
+        assert!(same_head(&detail, sha).is_ok());
+        detail.head_commit_sha = Some(sha.to_owned());
+        assert!(same_head(&detail, &sha.to_ascii_uppercase()).is_ok());
+
+        let other = "89abcdef0123456789abcdef0123456789abcdef";
+        detail.head_commit_sha = Some(format!("{other}\u{1b}[2J"));
+        let refused = same_head(&detail, sha).unwrap_err();
+        assert_eq!(refused.requested, sha);
+        assert_eq!(refused.returned, format!("{other}\u{FFFD}[2J"));
+
+        detail.head_commit_sha = None;
+        let refused = same_head(&detail, sha).unwrap_err();
+        assert_eq!(refused.returned, "none");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "proofline asked for the review of {sha}, but the server returned head commit none"
+            )
+        );
+    }
+
+    #[test]
+    fn same_head_refuses_a_patch_reviews_revision_id() {
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let mut detail = review("COMPLETED", Vec::new(), 0);
+        detail.kind = "PATCH".to_owned();
+        detail.head_commit_sha = Some(revision.to_owned());
+        let refused = same_head(&detail, revision).unwrap_err();
+        assert_eq!(refused.requested, revision);
+        assert_eq!(refused.returned, format!("patch:{revision}"));
+
+        detail.head_commit_sha = None;
+        let refused = same_head(&detail, revision).unwrap_err();
+        assert_eq!(refused.returned, "none");
+
+        // Every other kind is pinned to a commit.
+        detail.head_commit_sha = Some(revision.to_owned());
+        for kind in ["PULL_REQUEST", "COMMIT", "FILES", "REVISION_SCAN"] {
+            detail.kind = kind.to_owned();
+            assert!(same_head(&detail, revision).is_ok(), "{kind}");
+        }
+    }
+
     fn finding(severity: &str, lifecycle_state: &str) -> Finding {
         Finding {
             id: Uuid::nil(),
@@ -355,6 +488,7 @@ mod tests {
             lifecycle_state: lifecycle_state.to_owned(),
             remediation: None,
             evidence_refs: Vec::new(),
+            rule_refs: Vec::new(),
         }
     }
 

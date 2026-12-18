@@ -20,7 +20,7 @@ use crate::model::{
     RunNowRequest, RunNowResponse, ScanRequest, ScanResponse, StopResponse,
 };
 use crate::origin::Origin;
-use crate::text::terminal_safe;
+use crate::text::{one_line, terminal_safe};
 
 pub const USER_AGENT: &str = concat!("proofline-cli/", env!("CARGO_PKG_VERSION"));
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -44,9 +44,96 @@ fn mcp_request_timeout() -> Duration {
     MCP_REQUEST_TIMEOUT
 }
 
-#[derive(Debug, thiserror::Error)]
+/// Shared by command help, human-readable beta refusals and conditional hints.
+pub(crate) const PRIVATE_BETA_GUIDANCE: &str = "An organization administrator can open Settings → Workspace → General & Notifications → Private beta, \
+     select “Show features in private beta” and choose “Request access” for the feature.";
+
+/// Formats [`PRIVATE_BETA_GUIDANCE`] as a subordinate clause naming one
+/// feature (for example `"Verify"`), so conditional hints reuse the same
+/// request steps once without asserting admission status.
+pub(crate) fn private_beta_request_for(feature: &str) -> String {
+    let steps = PRIVATE_BETA_GUIDANCE
+        .strip_prefix("An ")
+        .and_then(|rest| rest.strip_suffix(" for the feature."))
+        .expect("PRIVATE_BETA_GUIDANCE starts with `An ` and ends with ` for the feature.`");
+    format!("an {steps} for {feature}.")
+}
+
+/// Formats a `private_beta_required` refusal so it always tells an organization
+/// administrator where to request access, without duplicating guidance the
+/// server already supplied.
+pub(crate) fn format_private_beta_message(detail: &str) -> String {
+    const WORKSPACE_PATH: &str = "Settings → Workspace → General & Notifications → Private beta";
+    let cleaned = one_line(detail);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("forbidden") {
+        return format!(
+            "This feature is in private beta for this organization. {PRIVATE_BETA_GUIDANCE}"
+        );
+    }
+    if trimmed.contains(WORKSPACE_PATH)
+        || trimmed.contains("Settings -> Workspace -> General & Notifications -> Private beta")
+    {
+        return trimmed.to_owned();
+    }
+    for legacy_suffix in [
+        "An organization administrator can request access in Settings → Organization → Private beta.",
+        "An organization administrator can request access in Settings -> Organization -> Private beta.",
+        "An organization administrator can request access in Settings → Private beta.",
+        "An organization administrator can request access in Settings -> Private beta.",
+        "An organization administrator can request access in the console.",
+        "An organization administrator can request access on the Private beta page of the organization's settings.",
+        "An organization administrator can request access on the Private beta page of the organization's settings in the Proofline console.",
+        "An organization administrator can ask for them on the Private beta page of the organization's settings in the Proofline console.",
+    ] {
+        if let Some(prefix) = trimmed.strip_suffix(legacy_suffix) {
+            let prefix = prefix.trim_end();
+            return if prefix.is_empty() {
+                PRIVATE_BETA_GUIDANCE.to_owned()
+            } else {
+                format!("{prefix} {PRIVATE_BETA_GUIDANCE}")
+            };
+        }
+    }
+    // Keep instructions phrased differently by the server, updating only the path.
+    for old_path in [
+        "Settings → Organization → Private beta",
+        "Settings -> Organization -> Private beta",
+    ] {
+        if trimmed.contains(old_path) {
+            return trimmed.replace(old_path, WORKSPACE_PATH);
+        }
+    }
+    if trimmed.ends_with(['.', '!', '?']) {
+        format!("{trimmed} {PRIVATE_BETA_GUIDANCE}")
+    } else {
+        format!("{trimmed}. {PRIVATE_BETA_GUIDANCE}")
+    }
+}
+
+/// Returns the actionable refusal line for an MCP tool result whose structured
+/// error code is `PRIVATE_BETA_REQUIRED`.
+pub(crate) fn private_beta_tool_refusal(value: &serde_json::Value) -> Option<String> {
+    let is_error = value.get("isError").and_then(serde_json::Value::as_bool) == Some(true);
+    if !is_error {
+        return None;
+    }
+    if value
+        .pointer("/structuredContent/error/code")
+        .and_then(serde_json::Value::as_str)
+        != Some("PRIVATE_BETA_REQUIRED")
+    {
+        return None;
+    }
+    let detail = value
+        .pointer("/structuredContent/error/message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    Some(format_private_beta_message(detail))
+}
+
+#[derive(Debug)]
 pub enum ApiError {
-    #[error("{origin} returned HTTP {status}: {detail}")]
     Problem {
         origin: String,
         status: u16,
@@ -61,15 +148,51 @@ pub enum ApiError {
         /// missing or malformed.
         configuration: Option<Box<ConfigurationProblem>>,
     },
-    #[error("could not reach {origin}: {reason}")]
-    Transport { origin: String, reason: String },
-    #[error("{origin} sent a response this CLI cannot read: {reason}")]
-    Protocol { origin: String, reason: String },
+    Transport {
+        origin: String,
+        reason: String,
+    },
+    Protocol {
+        origin: String,
+        reason: String,
+    },
     /// A CI job's credential could not be renewed before a request: the
     /// runner issued no identity, or the exchange named another organization.
-    #[error("could not renew this job's credential: {reason}")]
-    Renewal { reason: String, transient: bool },
+    Renewal {
+        reason: String,
+        transient: bool,
+    },
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Problem {
+                status: 403,
+                detail,
+                code: Some(code),
+                ..
+            } if code == "private_beta_required" => {
+                write!(f, "{}", format_private_beta_message(detail))
+            }
+            Self::Problem {
+                origin,
+                status,
+                detail,
+                ..
+            } => write!(f, "{origin} returned HTTP {status}: {detail}"),
+            Self::Transport { origin, reason } => write!(f, "could not reach {origin}: {reason}"),
+            Self::Protocol { origin, reason } => {
+                write!(f, "{origin} sent a response this CLI cannot read: {reason}")
+            }
+            Self::Renewal { reason, .. } => {
+                write!(f, "could not renew this job's credential: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 impl ApiError {
     /// Whether another read could succeed: the request did not reach
@@ -103,16 +226,6 @@ pub(crate) enum McpHttpError {
 }
 
 impl McpHttpError {
-    pub(crate) fn category(&self) -> &'static str {
-        match self {
-            Self::Http(_) => "http",
-            Self::Timeout => "timeout",
-            Self::Transport => "transport",
-            Self::Protocol => "protocol",
-            Self::TooLarge => "response_size",
-        }
-    }
-
     fn transport(error: &reqwest::Error) -> Self {
         if error.is_timeout() {
             Self::Timeout
@@ -169,6 +282,18 @@ impl ApiError {
         }
     }
 
+    /// Whether the server refused the request with `403` and problem code `private_beta_required`.
+    pub fn is_private_beta_required(&self) -> bool {
+        matches!(
+            self,
+            Self::Problem {
+                status: 403,
+                code: Some(code),
+                ..
+            } if code == "private_beta_required"
+        )
+    }
+
     /// The problem's RFC 9457 `type`. Branch on this, not on the detail.
     pub fn problem_type(&self) -> Option<&str> {
         match self {
@@ -186,6 +311,15 @@ impl ApiError {
     }
 }
 
+/// The validation route's answer to a draft configuration file.
+pub(crate) enum FileValidation {
+    /// 200: the body names the file's status and its notices.
+    Answered(serde_json::Value),
+    /// 422 `invalid_configuration`: the server refused the file, with or
+    /// without located errors.
+    Refused(serde_json::Value),
+}
+
 #[derive(Deserialize)]
 struct Problem {
     #[serde(rename = "type")]
@@ -196,6 +330,7 @@ struct Problem {
 }
 
 const PROBLEM_TYPE_PREFIX: &str = "urn:proofline:api:v2:";
+const INVALID_CONFIGURATION: &str = "urn:proofline:api:v2:invalid_configuration";
 
 /// The typed recovery members of an API v2 configuration refusal, as the
 /// public contract's problem types define them. Every string is
@@ -515,6 +650,14 @@ impl Http {
         self.client.post(url)
     }
 
+    pub(crate) fn delete(&self, url: Url) -> reqwest::RequestBuilder {
+        self.client.delete(url)
+    }
+
+    pub(crate) fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+        self.client.request(method, url)
+    }
+
     pub fn get(&self, url: Url) -> reqwest::RequestBuilder {
         self.client.get(url)
     }
@@ -662,6 +805,65 @@ impl Api {
         self.decode(&reply.body)
     }
 
+    /// Validate a draft repository configuration file at the generated API v2
+    /// route. A valid file answers 200 with its status and notices;
+    /// an invalid one answers a 422 `invalid_configuration` problem that
+    /// carries the located errors, which is the command's result, not its
+    /// failure. The refusal stands even when its error list is empty.
+    pub(crate) async fn validate_repository_file(
+        &self,
+        url: Url,
+        yaml: &str,
+    ) -> Result<FileValidation, ApiError> {
+        let body = serde_json::json!({ "yaml": yaml });
+        let (reply, _) = self
+            .http
+            .send(self.request(Method::POST, url).await?.json(&body))
+            .await?;
+        if reply.status.is_success() {
+            return self.decode(&reply.body).map(FileValidation::Answered);
+        }
+        let problem = self.http.problem(&reply);
+        if reply.status == StatusCode::UNPROCESSABLE_ENTITY
+            && problem.problem_type() == Some(INVALID_CONFIGURATION)
+        {
+            return self.decode(&reply.body).map(FileValidation::Refused);
+        }
+        Err(problem)
+    }
+
+    /// The open pull requests a first review can run on, at most 20.
+    pub(crate) async fn list_review_candidates(
+        &self,
+        search: Option<&str>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut url = self.url_list_review_candidates();
+        if let Some(search) = search {
+            url.query_pairs_mut().append_pair("search", search);
+        }
+        self.get(url).await
+    }
+
+    /// One repository's newest reviews that match the filters, at most 20.
+    pub(crate) async fn find_repository_reviews(
+        &self,
+        repository: Uuid,
+        pull_request_number: Option<u64>,
+        head_sha: Option<&str>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut url = self.url_find_repository_reviews(&repository.to_string());
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(number) = pull_request_number {
+                query.append_pair("pull_request_number", &number.to_string());
+            }
+            if let Some(head_sha) = head_sha {
+                query.append_pair("head_sha", head_sha);
+            }
+        }
+        self.get(url).await
+    }
+
     pub(crate) async fn list_page(
         &self,
         repository: Option<Uuid>,
@@ -675,8 +877,10 @@ impl Api {
             if let Some(repository) = repository {
                 query.append_pair("repository", &repository.to_string());
             }
+            // `query`, as the console's Reviews search sends it, parses
+            // qualifiers such as `type:scan`; `search` matches text alone.
             if let Some(search) = search {
-                query.append_pair("search", search);
+                query.append_pair("query", search);
             }
             if let Some(cursor) = cursor {
                 query.append_pair("cursor", cursor);
@@ -689,9 +893,13 @@ impl Api {
         &self,
         repository: &str,
         number: u64,
+        cursor: Option<&str>,
     ) -> Result<serde_json::Value, ApiError> {
-        self.get(self.url_list_pull_request_reviews(repository, &number.to_string()))
-            .await
+        let mut url = self.url_list_pull_request_reviews(repository, &number.to_string());
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        self.get(url).await
     }
 
     pub(crate) async fn scoped_history(
@@ -717,8 +925,9 @@ impl Api {
         &self,
         repository: &str,
         number: u64,
+        cursor: Option<&str>,
     ) -> Result<(serde_json::Value, ReviewFilters), ApiError> {
-        let raw = self.history(repository, number).await?;
+        let raw = self.history(repository, number, cursor).await?;
         let filters = ReviewFilters::deserialize(&raw["filters"])
             .map_err(|error| self.http.protocol(error.to_string()))?;
         Ok((raw, filters))
@@ -760,26 +969,62 @@ impl Api {
         self.decode(&reply.body)
     }
 
-    /// Stores a secret value. The request body is the only place the value
-    /// goes: the server answers with the name alone, and a refusal names no value.
-    /// The status receipt of one configuration approval, as the server sent it.
-    pub(crate) async fn configuration_approval(
+    /// Checks a finding or a fix again, or converges on the re-check already
+    /// recorded for the same input.
+    pub(crate) async fn recheck(
         &self,
-        approval: Uuid,
+        route: &[String],
+        subject: &str,
+        id: Uuid,
+        commit_sha: Option<&str>,
     ) -> Result<serde_json::Value, ApiError> {
-        self.get(self.url_get_configuration_approval(&approval.to_string()))
-            .await
-    }
-
-    pub(crate) async fn put_secret(
-        &self,
-        name: &str,
-        value: &SecretString,
-    ) -> Result<(), ApiError> {
+        let mut body = serde_json::json!({ "subject": subject, "id": id });
+        if let Some(commit_sha) = commit_sha {
+            body["commit_sha"] = commit_sha.into();
+        }
         let (reply, _) = self
             .http
             .send(
-                self.request(Method::PUT, self.url_set_organization_secret(name))
+                self.request(
+                    Method::POST,
+                    self.http.origin.join(route.iter().map(String::as_str)),
+                )
+                .await?
+                .json(&body),
+            )
+            .await?;
+        if !reply.status.is_success() {
+            return Err(self.http.problem(&reply));
+        }
+        self.decode(&reply.body)
+    }
+
+    pub(crate) async fn rechecks(
+        &self,
+        route: &[String],
+        subject: &str,
+        id: Uuid,
+    ) -> Result<serde_json::Value, ApiError> {
+        let mut url = self.http.origin.join(route.iter().map(String::as_str));
+        url.query_pairs_mut()
+            .append_pair("subject", subject)
+            .append_pair("id", &id.to_string());
+        self.get(url).await
+    }
+
+    /// Stores a secret value. The request body is the only place the value
+    /// goes: the server answers with the name alone, and a refusal names no value.
+    /// `route` holds the path segments of the generated `secret set` binding.
+    pub(crate) async fn put_secret(
+        &self,
+        route: &[String],
+        value: &SecretString,
+    ) -> Result<(), ApiError> {
+        let url = self.http.origin.join(route.iter().map(String::as_str));
+        let (reply, _) = self
+            .http
+            .send(
+                self.request(Method::PUT, url)
                     .await?
                     .json(&serde_json::json!({ "value": value.expose_secret() })),
             )
@@ -850,6 +1095,13 @@ impl Api {
         serde_json::from_value(raw).map_err(|error| self.http.protocol(error.to_string()))
     }
 
+    /// Resolve a current repository link by full name inside the token's grant.
+    pub(crate) async fn review_repository_by_name(&self, name: &str) -> Result<Uuid, ApiError> {
+        let mut url = self.url(&["review-repository-source"]);
+        url.query_pairs_mut().append_pair("full_name", name);
+        self.repository_address(url).await
+    }
+
     /// Resolve a clone URL within this token's organization and repository scope.
     pub(crate) async fn resolve_source(
         &self,
@@ -857,10 +1109,6 @@ impl Api {
         remote: &crate::git::RemoteRepository,
         read: RepositoryRead,
     ) -> Result<(String, Uuid), ApiError> {
-        #[derive(Deserialize)]
-        struct Address {
-            repository_id: Uuid,
-        }
         let mut url = if read == RepositoryRead::Scan {
             self.url(&["scan-repository-source"])
         } else {
@@ -873,9 +1121,18 @@ impl Api {
         if read == RepositoryRead::History {
             url.query_pairs_mut().append_pair("history", "true");
         }
+        let repository_id = self.repository_address(url).await?;
+        Ok((remote.full_name.clone(), repository_id))
+    }
+
+    async fn repository_address(&self, url: Url) -> Result<Uuid, ApiError> {
+        #[derive(Deserialize)]
+        struct Address {
+            repository_id: Uuid,
+        }
         let reply = self.read(url, "application/json").await?;
         let address: Address = self.decode(&reply.body)?;
-        Ok((remote.full_name.clone(), address.repository_id))
+        Ok(address.repository_id)
     }
 
     /// The same repositories for a token that may request scans, which need
@@ -896,13 +1153,25 @@ impl Api {
     }
 
     /// The token's browser-delegated grants and whether they still work. The
-    /// The repository's configuration validation route, in the first-party
-    /// CLI contract. Its `:validate` segment is outside the generated builders.
-    pub(crate) fn url_validate_repository_configuration(&self, repo_id: &str) -> Url {
-        self.url(&["repositories", repo_id, "configuration:validate"])
+    /// route belongs to the first-party CLI contract, not the public one.
+    /// Asks an environment question under a personal token (#59521).
+    pub(crate) async fn ask_environment_question(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.tool_post(self.url(&["investigations", "questions"]), body)
+            .await
     }
 
-    /// route belongs to the first-party CLI contract, not the public one.
+    /// The investigation an environment question started, as its asker reads it.
+    pub(crate) async fn environment_question(
+        &self,
+        investigation: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.get(self.url(&["investigations", "questions", investigation]))
+            .await
+    }
+
     pub(crate) async fn agent_delegation(&self) -> Result<AgentDelegation, ApiError> {
         let raw = self.get(self.url(&["agent-delegation"])).await?;
         serde_json::from_value(raw).map_err(|error| self.http.protocol(error.to_string()))
@@ -937,7 +1206,7 @@ impl Api {
     ) -> Result<RunNowResponse, ApiError> {
         let repository = repository_id.to_string();
         let number = number.to_string();
-        let url = self.url_request_review(&repository, &number);
+        let url = self.url_request_pull_review(&repository, &number);
         let request = self.request(Method::POST, url).await?;
         let request = match mode {
             Some(mode) => request.json(&RunNowRequest { mode }),
@@ -1097,5 +1366,186 @@ impl Api {
         self.http
             .origin
             .join(["orgs", "by-id", &organization, "reviews", &review])
+    }
+
+    /// The console page of an investigation, such as the one deciding a fix re-check.
+    pub fn investigation_url(&self, investigation_id: Uuid) -> Url {
+        let organization = self.organization_id.to_string();
+        let investigation = investigation_id.to_string();
+        self.http.origin.join([
+            "orgs",
+            "by-id",
+            &organization,
+            "investigations",
+            &investigation,
+        ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        ApiError, PRIVATE_BETA_GUIDANCE, format_private_beta_message, private_beta_request_for,
+        private_beta_tool_refusal,
+    };
+
+    fn problem(status: u16, detail: &str, code: Option<&str>) -> ApiError {
+        ApiError::Problem {
+            origin: "https://proofline.example".to_owned(),
+            status,
+            detail: detail.to_owned(),
+            code: code.map(str::to_owned),
+            problem_type: None,
+            configuration: None,
+        }
+    }
+
+    #[test]
+    fn private_beta_message_appends_settings_path_without_duplicating_existing_guidance() {
+        assert_eq!(
+            format_private_beta_message("Walkthroughs are in private beta."),
+            format!("Walkthroughs are in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+        assert_eq!(
+            format_private_beta_message("Fixes require private beta admission"),
+            format!("Fixes require private beta admission. {PRIVATE_BETA_GUIDANCE}")
+        );
+        for old_path in [
+            "Settings → Organization → Private beta",
+            "Settings -> Organization -> Private beta",
+        ] {
+            let detail = format!(
+                "Slack is in private beta. An organization administrator can request access in {old_path}."
+            );
+            assert_eq!(
+                format_private_beta_message(&detail),
+                "Slack is in private beta. An organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for the feature."
+            );
+            let detail = format!("Fixes are in private beta. Open {old_path} to request access.");
+            assert_eq!(
+                format_private_beta_message(&detail),
+                "Fixes are in private beta. Open Settings → Workspace → General & Notifications → Private beta to request access."
+            );
+        }
+        for current_path in [
+            "Settings → Workspace → General & Notifications → Private beta",
+            "Settings -> Workspace -> General & Notifications -> Private beta",
+        ] {
+            let detail =
+                format!("Fixes are in private beta. Open {current_path} to request access.");
+            assert_eq!(format_private_beta_message(&detail), detail);
+        }
+        assert_eq!(
+            format_private_beta_message(
+                "Investigations are in private beta for this organization. An organization administrator can request access in the console."
+            ),
+            format!(
+                "Investigations are in private beta for this organization. {PRIVATE_BETA_GUIDANCE}"
+            )
+        );
+        assert_eq!(
+            format_private_beta_message(
+                "Scans and audits are in private beta. An organization administrator can request access in Settings → Private beta."
+            ),
+            format!("Scans and audits are in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+        assert_eq!(
+            format_private_beta_message(
+                "Verify is in private beta, and this organization has not joined it. An organization administrator can request access on the Private beta page of the organization's settings."
+            ),
+            format!(
+                "Verify is in private beta, and this organization has not joined it. {PRIVATE_BETA_GUIDANCE}"
+            )
+        );
+        for bare in ["", "   ", "Forbidden", "forbidden"] {
+            assert_eq!(
+                format_private_beta_message(bare),
+                format!(
+                    "This feature is in private beta for this organization. {PRIVATE_BETA_GUIDANCE}"
+                )
+            );
+        }
+        assert_eq!(
+            format_private_beta_message("Fixes\u{1b}[2J\nare in private beta."),
+            format!("Fixes\u{FFFD}[2J are in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+        assert_eq!(
+            private_beta_request_for("Verify"),
+            "an organization administrator can open Settings → Workspace → General & Notifications → Private beta, select “Show features in private beta” and choose “Request access” for Verify."
+        );
+    }
+
+    #[test]
+    fn api_error_display_formats_coded_private_beta_refusals_cleanly() {
+        let beta = problem(
+            403,
+            "Fixes are in private beta.",
+            Some("private_beta_required"),
+        );
+        assert!(beta.is_private_beta_required());
+        assert_eq!(
+            beta.to_string(),
+            format!("Fixes are in private beta. {PRIVATE_BETA_GUIDANCE}")
+        );
+
+        let other_403 = problem(403, "missing scope", Some("scope_required"));
+        assert!(!other_403.is_private_beta_required());
+        assert_eq!(
+            other_403.to_string(),
+            "https://proofline.example returned HTTP 403: missing scope"
+        );
+
+        let wrong_status = problem(404, "not found", Some("private_beta_required"));
+        assert!(!wrong_status.is_private_beta_required());
+        assert_eq!(
+            wrong_status.to_string(),
+            "https://proofline.example returned HTTP 404: not found"
+        );
+    }
+
+    #[test]
+    fn mcp_private_beta_refusal_formats_only_private_beta_tool_errors() {
+        let refused = json!({
+            "isError": true,
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "PRIVATE_BETA_REQUIRED",
+                    "message": "Fixes are in private beta.",
+                    "retryable": false
+                }
+            }
+        });
+        assert_eq!(
+            private_beta_tool_refusal(&refused),
+            Some(format!(
+                "Fixes are in private beta. {PRIVATE_BETA_GUIDANCE}"
+            ))
+        );
+
+        let non_error = json!({
+            "isError": false,
+            "structuredContent": {
+                "error": {
+                    "code": "PRIVATE_BETA_REQUIRED",
+                    "message": "Fixes are in private beta."
+                }
+            }
+        });
+        assert_eq!(private_beta_tool_refusal(&non_error), None);
+
+        let auth_error = json!({
+            "isError": true,
+            "structuredContent": {
+                "ok": false,
+                "error": {
+                    "code": "NOT_AUTHORIZED",
+                    "message": "Missing scope."
+                }
+            }
+        });
+        assert_eq!(private_beta_tool_refusal(&auth_error), None);
     }
 }

@@ -9,10 +9,15 @@
 use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, Metadata, Permissions};
 use std::io::{ErrorKind, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 
-use super::{CredentialError, Stored};
+use keyring_core::{CredentialStore, Error};
+use sha2::{Digest as _, Sha256};
+
+use super::{CredentialError, Layout, Origin, Resource, Slot, Stored, delete_keys};
 
 const NAME: &str = "credentials.json";
 /// A sign-in is a few hundred bytes; this bounds a file that is not ours.
@@ -66,19 +71,106 @@ impl CredentialFile {
 
     pub(super) fn write(&self, key: &str, stored: Stored) -> Result<(), CredentialError> {
         self.private_directory()?;
-        // An unparsable file holds no usable sign-in, so a new one replaces it.
-        let mut entries = match self.entries() {
-            Ok(entries) => entries.unwrap_or_default(),
-            Err(CredentialError::Corrupt) => Entries::new(),
-            Err(error) => return Err(error),
-        };
+        let _lock = self.lock_directory()?;
+        let mut entries = self.for_write()?;
         entries.insert(key.to_owned(), stored);
         self.replace(&entries)
+    }
+
+    /// Keep a receipt separate from the token so a missing or damaged token
+    /// file cannot make a recovered keychain authoritative again.
+    pub(super) fn write_scoped(
+        &self,
+        origin: &Origin,
+        stored: Stored,
+    ) -> Result<(), CredentialError> {
+        self.private_directory()?;
+        let _lock = self.lock_directory()?;
+        let mut entries = self.for_write()?;
+        for resource in [Resource::Api, Resource::Mcp] {
+            entries.remove(&Slot::Clerk(resource).key(origin));
+        }
+        entries.insert(Slot::Device.key(origin), stored);
+        File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(self.pending_cleanup(origin))
+            .map_err(|error| self.io_error(&error))?;
+        self.replace(&entries)
+    }
+
+    fn pending_cleanup(&self, origin: &Origin) -> PathBuf {
+        let hash = hex::encode(Sha256::digest(origin.as_key().as_bytes()));
+        self.directory.join(format!("pending-keychain-{hash}"))
+    }
+
+    fn lock_directory(&self) -> Result<File, CredentialError> {
+        let directory = File::open(&self.directory).map_err(|error| self.io_error(&error))?;
+        directory.lock().map_err(|error| self.io_error(&error))?;
+        Ok(directory)
+    }
+
+    /// Two commands can see the same receipt. Recheck under the directory
+    /// lock so the second cannot delete a fresh login after the first recovered.
+    pub(super) fn with_keychain<T>(
+        &self,
+        origin: &Origin,
+        store: &CredentialStore,
+        layout: Layout,
+        call: impl FnOnce(&CredentialStore, Layout) -> keyring_core::Result<T>,
+    ) -> keyring_core::Result<T> {
+        let marker = self.pending_cleanup(origin);
+        let refused = |error| Error::NoStorageAccess(Box::new(error));
+        if layout == Layout::DeveloperId {
+            // Serialize migration with signed readers, writes and logout across
+            // processes. A second bridge must see the new item before it tries
+            // the old one.
+            self.private_directory()
+                .map_err(|error| Error::NoStorageAccess(Box::new(error)))?;
+        } else if !marker.try_exists().map_err(refused)? {
+            return call(store, layout);
+        }
+        let directory = self
+            .lock_directory()
+            .map_err(|error| Error::NoStorageAccess(Box::new(error)))?;
+        let metadata = directory.metadata().map_err(refused)?;
+        owner_only(&self.directory, &metadata)
+            .map_err(|error| Error::NoStorageAccess(Box::new(error)))?;
+        if marker.try_exists().map_err(refused)? {
+            // A source build must not consume the receipt and leave behind
+            // the signed item that the offline sign-in superseded.
+            #[cfg(target_os = "macos")]
+            let cleanup = Layout::DeveloperId;
+            #[cfg(not(target_os = "macos"))]
+            let cleanup = layout;
+            delete_keys(store, &cleanup.accounts(origin))?;
+            std::fs::remove_file(marker).map_err(refused)?;
+        }
+        call(store, layout)
+    }
+
+    fn for_write(&self) -> Result<Entries, CredentialError> {
+        // An unparsable file holds no usable sign-in, so a new one replaces it.
+        match self.entries() {
+            Ok(entries) => Ok(entries.unwrap_or_default()),
+            Err(CredentialError::Corrupt) => Ok(Entries::new()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Removes the entries for `keys`, and the file once it holds no entry.
     /// Returns whether any of them existed.
     pub(super) fn remove(&self, keys: &[String]) -> Result<bool, CredentialError> {
+        if !self
+            .directory
+            .try_exists()
+            .map_err(|error| self.io_error(&error))?
+        {
+            return Ok(false);
+        }
+        let _lock = self.lock_directory()?;
         let Some(mut entries) = self.entries()? else {
             return Ok(false);
         };
@@ -206,6 +298,8 @@ mod tests {
             organization_id: Uuid::from_u128(organization),
             scope: Some("reviews:read".to_owned()),
             expires_at: Some(1),
+            organization_name: None,
+            renewal: None,
         }
     }
 
@@ -213,6 +307,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = CredentialFile::in_directory(root.path().join("proofline"));
         (root, file)
+    }
+
+    /// A marker left by an earlier release must keep its name.
+    #[test]
+    fn names_the_pending_cleanup_marker_by_the_sha256_of_the_origin() {
+        let (_root, file) = file();
+        let origin = Origin::parse("https://a.example").unwrap();
+        assert_eq!(
+            file.pending_cleanup(&origin),
+            file.directory.join(
+                "pending-keychain-38612c965a9c4c35d713439919804ad960eb54d0ad41b4362ffd85343d4bbb4f"
+            )
+        );
     }
 
     #[test]
